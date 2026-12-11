@@ -1420,69 +1420,156 @@ def format_daily_item_card(item: dict) -> str:
 
 
 # ==================== موتور صوتی اختصاصی گوینده فارسی (Gemini Multi-Key + ElevenLabs) ====================
+def normalize_text_for_persian_tts(text: str) -> str:
+    """تبدیل اختصارات انگلیسی (مثل QR به کیو آر) و اعمال دقیق دیکشنری تلفظ فارسی بدون تغییر متن روی تصویر."""
+    out = text or ""
+    out = out.replace("%", " درصد").replace("٪", " درصد")
+    for lat, fa_pron in LATIN_TO_PERSIAN_TTS.items():
+        out = re.sub(rf"(?<![A-Za-z]){re.escape(lat)}(?![A-Za-z])", fa_pron, out, flags=re.IGNORECASE)
+    out = apply_pronunciation_dict(out)
+    return re.sub(r"\s+", " ", out).strip()
+
+
+def get_gemini_tts_keys() -> list:
+    """پشتیبانی از یک یا چند کلید Gemini (کلید اصلی + GEMINI_API_KEY_2 و GEMINI_API_KEY_3 یا جداشده با کاما)."""
+    keys = []
+    for env_name in ("GEMINI_API_KEY", "GEMINI_API_KEY_2", "GEMINI_API_KEY_3"):
+        val = os.getenv(env_name, "").strip()
+        if val:
+            keys.extend(k.strip() for k in val.split(",") if k.strip())
+    seen, out = set(), []
+    for k in keys:
+        if k not in seen:
+            seen.add(k)
+            out.append(k)
+    return out
+
+
 async def prepare_viral_daily_editorial(session: aiohttp.ClientSession, items: list) -> dict:
-    """آماده‌سازی تیتر نمایشی و متن گفتاری اعراب‌دار با احترام ۱۰۰٪ به متن‌های تایید/قفل‌شده."""
-    result_items = []
-    for it in items:
-        raw_hl = it.get("headline", "").strip()
-        if it.get("exact_lock"):
-            spoken = await diacritize_persian_for_tts(session, raw_hl)
-            result_items.append({
-                "display_headline": raw_hl,
-                "spoken_text": spoken or raw_hl,
-                "tag": it.get("tag", "خبر شیراز"),
-            })
-        else:
-            disp = smart_truncate_words(raw_hl, 98)
-            spoken = await diacritize_persian_for_tts(session, disp)
-            result_items.append({
-                "display_headline": disp,
-                "spoken_text": spoken or disp,
-                "tag": it.get("tag", "خبر شیراز"),
-            })
-    return {"items": result_items}
+    """آماده‌سازی تیترها و کلمات کلیدی؛ متن خبرهای تاییدشده روی تصویر ثابت می‌ماند و فقط برای گفتار اعراب‌گذاری دقیق می‌شود."""
+    selected = items[:8]
+    diac_strip = re.compile(r"[\u064b-\u0652\u0670]+")
 
+    def finalize_complete_sentence(s: str, limit: int = 120) -> str:
+        t = smart_truncate_words(sanitize_display_headline(s), limit)
+        words = t.split()
+        while len(words) > 2 and words[-1].strip("،.؛:!؟«»") in HOOK_FORBIDDEN_END_WORDS:
+            words.pop()
+        return " ".join(words) if words else t
 
-async def _tts_via_elevenlabs(session: aiohttp.ClientSession, text: str, raw_out: str) -> tuple:
-    """تولید صدا با ElevenLabs (در صورت ثبت کلید در محیط)."""
-    if not ELEVENLABS_API_KEY:
-        return False, "no_key"
-    url = f"https://api.elevenlabs.io/v1/text-to-speech/{ELEVENLABS_VOICE_ID}"
-    headers = {
-        "xi-api-key": ELEVENLABS_API_KEY,
-        "Content-Type": "application/json",
-        "Accept": "audio/mpeg",
+    fallback_items = []
+    for it in selected:
+        raw_hl = sanitize_display_headline(it.get("headline", "")) or BRAND_TITLE_FA
+        hl = raw_hl if it.get("exact_lock") else (finalize_complete_sentence(raw_hl, 95) or BRAND_TITLE_FA)
+        words = [w.strip("،.؛:!؟«»") for w in hl.split() if len(w.strip("،.؛:!؟«»")) >= 3]
+        fallback_items.append({
+            "display_headline": hl,
+            "highlight_words": words[:2],
+            "spoken_text": normalize_text_for_persian_tts(hl),
+        })
+    fallback = {
+        "items": fallback_items,
+        "outro_question": "کدوم خبر امروز مهم‌تر بود؟ شماره‌شو کامنت کن!",
     }
-    body = {
+    if not GEMINI_API_KEY or not selected:
+        return fallback
+
+    numbered_lines = []
+    for i, it in enumerate(selected):
+        txt = sanitize_display_headline(it.get("headline", ""))
+        lock_tag = " [متن تاییدشده و قفل کاربر - بدون تغییر کلمات]" if it.get("exact_lock") else ""
+        numbered_lines.append(f"{i + 1}. {txt}{lock_tag}")
+    numbered = "\n".join(numbered_lines)
+
+    extra_rules = (
+        "\nقواعد تکمیلی اجباری:\n"
+        "- برای هر خبری که برچسب [متن تاییدشده و قفل کاربر] دارد، display_headline باید ۱۰۰٪ عیناً همان متن باشد و در spoken_text دقیقاً همان کلمات را فقط با اعراب‌گذاری هوشمند روی کلمات حساس (مثل شُهَدایِ، قُبورِ، عَمَلکَردِ، مَمَسَنی) و تبدیل حروف انگلیسی (مثل QR به کیو آر) برگردان و هیچ کلمه‌ای کم یا زیاد نکن.\n"
+        "- برای سایر خبرها اگر متن طولانی است، آن را به یک جمله کاملاً تمام‌شده (۷ تا ۱۲ کلمه) خلاصه کن و هرگز با حرف اضافه معلق تمام نکن."
+    )
+    raw = await gemini_generate(session, f"{VIRAL_DAILY_BATCH_PROMPT}{extra_rules}\n\nخبرهای امروز:\n{numbered}")
+    if not raw:
+        return fallback
+
+    m = re.search(r"\{.*\}", raw, re.DOTALL)
+    if not m:
+        return fallback
+    try:
+        parsed = json.loads(m.group(0))
+        p_items = parsed.get("items") or []
+        out_items = []
+        for idx, fb in enumerate(fallback_items):
+            is_locked = bool(selected[idx].get("exact_lock"))
+            if idx < len(p_items) and isinstance(p_items[idx], dict):
+                kws = [strip_emojis_for_font(str(k)).strip("،.؛:!؟«»") for k in (p_items[idx].get("highlight_words") or []) if str(k).strip()]
+                if is_locked:
+                    d_hl = fb["display_headline"]
+                    sp_cand = sanitize_display_headline(str(p_items[idx].get("spoken_text", "")))
+                    same_words = bool(sp_cand) and (
+                        diac_strip.sub("", normalize_text_for_persian_tts(sp_cand)).split()
+                        == diac_strip.sub("", normalize_text_for_persian_tts(d_hl)).split()
+                    )
+                    sp = normalize_text_for_persian_tts(sp_cand) if same_words else fb["spoken_text"]
+                else:
+                    d_hl = finalize_complete_sentence(str(p_items[idx].get("display_headline", "")), 115) or fb["display_headline"]
+                    sp = normalize_text_for_persian_tts(finalize_complete_sentence(str(p_items[idx].get("spoken_text", "")), 150) or d_hl)
+                out_items.append({
+                    "display_headline": d_hl,
+                    "highlight_words": kws[:3] if kws else fb["highlight_words"],
+                    "spoken_text": sp,
+                })
+            else:
+                out_items.append(fb)
+        outro_q = finalize_complete_sentence(str(parsed.get("outro_question", "")), 78) or fallback["outro_question"]
+        return {"items": out_items, "outro_question": outro_q}
+    except Exception:
+        return fallback
+
+
+async def _tts_via_elevenlabs(session: aiohttp.ClientSession, text: str, raw_out: str) -> bool:
+    if not ELEVENLABS_API_KEY:
+        return False
+    url = f"https://api.elevenlabs.io/v1/text-to-speech/{ELEVENLABS_VOICE_ID}"
+    headers = {"xi-api-key": ELEVENLABS_API_KEY, "Content-Type": "application/json", "Accept": "audio/mpeg"}
+    payload = {
         "text": text,
         "model_id": "eleven_multilingual_v2",
-        "voice_settings": {"stability": 0.55, "similarity_boost": 0.78},
+        "voice_settings": {"stability": 0.45, "similarity_boost": 0.78, "style": 0.35},
     }
     try:
-        async with session.post(url, headers=headers, json=body, timeout=aiohttp.ClientTimeout(total=45)) as resp:
+        async with session.post(url, headers=headers, json=payload, timeout=aiohttp.ClientTimeout(total=35)) as resp:
             if resp.status == 200:
-                audio_bytes = await resp.read()
-                if len(audio_bytes) > 500:
+                data = await resp.read()
+                if len(data) > 1000:
                     with open(raw_out, "wb") as f:
-                        f.write(audio_bytes)
-                    return True, ""
-            err_txt = (await resp.text())[:220]
-            return False, f"HTTP {resp.status}: {err_txt}"
-    except Exception as e:
-        return False, str(e)
+                        f.write(data)
+                    return True
+    except Exception:
+        pass
+    return False
 
 
-async def _tts_via_gemini_native(session: aiohttp.ClientSession, text: str, raw_wav_out: str, is_female: bool = False) -> tuple:
-    """موتور صوتی اختصاصی Gemini TTS با چرخش خودکار بین تمام کلیدهای GEMINI_API_KEY و GEMINI_API_KEY_2."""
-    all_keys = _get_gemini_tts_keys()
-    if not all_keys:
-        return False, "کلید GEMINI_API_KEY ثبت نشده است."
+async def _tts_via_gemini_native(
+    session: aiohttp.ClientSession,
+    text: str,
+    raw_wav_out: str,
+    is_female: bool = False,
+    exhausted_pairs: set = None,
+) -> tuple:
+    """موتور صوتی Gemini Native TTS (دقیقاً صدای کلیپ اول) با چرخش خودکار روی هر ۲ مدل TTS و مدیریت دقیق 429."""
+    keys = get_gemini_tts_keys()
+    if not keys:
+        return False, "کلید GEMINI_API_KEY تنظیم نشده است."
+
+    if exhausted_pairs is None:
+        exhausted_pairs = set()
 
     voice_name = "Kore" if is_female else "Charon"
+    tts_models = ["gemini-2.5-flash-preview-tts", "gemini-2.5-pro-preview-tts"]
     styled_prompt = (
-        "Read this Persian TV news bulletin segment in a crisp, natural, energetic Iranian news anchor voice. "
-        "Pronounce every Persian word and Fars province place name accurately according to the diacritics "
-        "(e.g. Mamasani = مَمَسَنی, Beyza = بَیضا, khabar = خَبَر), with confident pacing and zero hesitation:\n"
+        "Read this short Persian TV news item in a crisp, natural, authoritative, energetic Iranian news anchor voice. "
+        "CRITICAL: If the text starts with a news number like 'خبرِ اول.' or 'خبرِ دوم.', stop completely at the period with a brief pause "
+        "and NEVER attach an ezafe to link the number to the next word. "
+        "Pronounce every Persian word, diacritic, and Fars place name accurately (e.g. مَمَسَنی، بَیضا، شُهَدایِ، قُبورِ، جَهرُم):\n"
         f"{text}"
     )
     body = {
@@ -1493,70 +1580,67 @@ async def _tts_via_gemini_native(session: aiohttp.ClientSession, text: str, raw_
         },
     }
 
-    # اول کلیدهایی که امروز پر نشده‌اند را امتحان می‌کنیم
-    active_keys = [k for k in all_keys if k not in _EXHAUSTED_TTS_KEYS] or list(all_keys)
-    last_reason = "سهمیه روزانه صدای Gemini TTS روی این کلید پر شده است."
-
-    for api_key in active_keys:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key={api_key}"
-        backoffs = [8.0, 18.0]
-        for attempt in range(len(backoffs) + 1):
-            try:
-                async with session.post(url, json=body, timeout=aiohttp.ClientTimeout(total=60)) as resp:
-                    if resp.status == 200:
-                        data = await resp.json()
-                        cands = data.get("candidates") or []
-                        for p in ((cands[0].get("content", {}).get("parts") or []) if cands else []):
-                            inline = p.get("inlineData") or p.get("inline_data")
-                            if inline and inline.get("data"):
-                                raw_bytes = base64.b64decode(inline["data"])
-                                if len(raw_bytes) < 400:
-                                    continue
-                                mime = (inline.get("mimeType") or inline.get("mime_type") or "").lower()
-                                if any(x in mime for x in ("wav", "mp3", "mpeg", "ogg")):
-                                    with open(raw_wav_out, "wb") as f:
-                                        f.write(raw_bytes)
+    last_err = "پاسخ صوتی از Gemini دریافت نشد."
+    for round_idx in range(4):
+        any_available = False
+        min_wait = 22.0
+        for api_key in keys:
+            for model_name in tts_models:
+                pair = (api_key, model_name)
+                if pair in exhausted_pairs:
+                    continue
+                any_available = True
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
+                try:
+                    async with session.post(url, json=body, timeout=aiohttp.ClientTimeout(total=65)) as resp:
+                        if resp.status == 200:
+                            data = await resp.json()
+                            cands = data.get("candidates") or []
+                            for p in ((cands[0].get("content", {}).get("parts") or []) if cands else []):
+                                inline = p.get("inlineData") or p.get("inline_data")
+                                if inline and inline.get("data"):
+                                    raw_bytes = base64.b64decode(inline["data"])
+                                    if len(raw_bytes) < 400:
+                                        continue
+                                    mime = (inline.get("mimeType") or inline.get("mime_type") or "").lower()
+                                    if any(x in mime for x in ("wav", "mp3", "mpeg", "ogg")):
+                                        with open(raw_wav_out, "wb") as f:
+                                            f.write(raw_bytes)
+                                        return True, ""
+                                    sr_m = re.search(r"rate=(\d+)", mime)
+                                    sr = int(sr_m.group(1)) if sr_m else 24000
+                                    with wave.open(raw_wav_out, "wb") as wf:
+                                        wf.setnchannels(1)
+                                        wf.setsampwidth(2)
+                                        wf.setframerate(sr)
+                                        wf.writeframes(raw_bytes)
                                     return True, ""
-                                sr_m = re.search(r"rate=(\d+)", mime)
-                                sr = int(sr_m.group(1)) if sr_m else 24000
-                                with wave.open(raw_wav_out, "wb") as wf:
-                                    wf.setnchannels(1)
-                                    wf.setsampwidth(2)
-                                    wf.setframerate(sr)
-                                    wf.writeframes(raw_bytes)
-                                return True, ""
-                        last_reason = "پاسخ صوتی خالی از Gemini دریافت شد."
-                        break
+                            last_err = f"مدل {model_name} خروجی صوتی برنگرداند."
+                        elif resp.status == 429:
+                            err_txt = await resp.text()
+                            low_err = err_txt.lower()
+                            if ("perday" in low_err) or ("requestsperday" in low_err) or ("daily" in low_err):
+                                exhausted_pairs.add(pair)
+                                last_err = "سهمیه روزانه صدای Gemini TTS روی این کلید پر شده است."
+                            else:
+                                rm = re.search(r'retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s', err_txt)
+                                w_s = min(62.0, float(rm.group(1)) + 2.0) if rm else 23.0
+                                min_wait = min(min_wait, w_s)
+                                last_err = "محدودیت تعداد درخواست در دقیقه Gemini TTS (429)."
+                        elif resp.status in (400, 403, 404):
+                            exhausted_pairs.add(pair)
+                            last_err = f"مدل {model_name} در دسترس نیست (کد {resp.status})."
+                        else:
+                            last_err = f"خطای موقت سرور Gemini (کد {resp.status})."
+                except Exception as e:
+                    last_err = str(e)
 
-                    err_txt = await resp.text()
-                    low_err = err_txt.lower()
-                    if resp.status == 429:
-                        # تشخیص پر شدن سهمیه روزانه (PerDay) در برابر محدودیت دقیقه‌ای (PerMinute)
-                        is_daily = any(tok in low_err for tok in ("perday", "per_day", "daily", "generaterequestsperday"))
-                        if is_daily:
-                            _EXHAUSTED_TTS_KEYS.add(api_key)
-                            last_reason = "سهمیه روزانه صدای Gemini TTS روی این کلید پر شده است."
-                            break
-                        if attempt < len(backoffs):
-                            wait_s = backoffs[attempt]
-                            rm = re.search(r'retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s', err_txt)
-                            if rm:
-                                wait_s = min(35.0, float(rm.group(1)) + 1.5)
-                            await asyncio.sleep(wait_s)
-                            continue
-                        last_reason = "محدودیت نرخ درخواست (429) روی کلید Gemini TTS."
-                        break
-                    elif resp.status == 503 and attempt < len(backoffs):
-                        await asyncio.sleep(backoffs[attempt])
-                        continue
-                    else:
-                        last_reason = f"خطای سرور Gemini (کد {resp.status})"
-                        break
-            except Exception as e:
-                last_reason = f"خطای شبکه Gemini: {e}"
-                if attempt < 1:
-                    await asyncio.sleep(2.5)
-    return False, last_reason
+        if not any_available or len(exhausted_pairs) >= len(keys) * len(tts_models):
+            return False, last_err
+        if round_idx < 3:
+            await asyncio.sleep(min_wait)
+
+    return False, last_err
 
 
 async def synthesize_broadcast_tts(
@@ -1565,46 +1649,39 @@ async def synthesize_broadcast_tts(
     out_wav: str,
     work_dir: str,
     already_diacritized: bool = False,
-    lock_engine: str = "",
+    allow_edge_fallback: bool = False,
+    exhausted_pairs: set = None,
 ) -> tuple:
-    """تولید صدای یکدست رادیویی با قفل کامل روی موتور اختصاصی."""
-    diac_text = apply_pronunciation_dict(raw_text) if already_diacritized else await diacritize_persian_for_tts(session, raw_text)
+    """تولید صدای اختصاصی گوینده خبری (ElevenLabs یا Gemini TTS). در سبک ۶ هرگز روی FaridNeural تکراری نمی‌افتد."""
+    diac_text = normalize_text_for_persian_tts(raw_text) if already_diacritized else normalize_text_for_persian_tts(await diacritize_persian_for_tts(session, raw_text))
     is_female = CONFIG.get("tts_profile") == "studio_anchor_f"
     raw_in = os.path.join(work_dir, f"tts_src_{int(time.time()*1000)}_{random.randint(10,99)}.wav")
     engine_used = ""
     err_reason = ""
 
-    if (not lock_engine or lock_engine == "ElevenLabs") and ELEVENLABS_API_KEY:
-        raw_el = raw_in.replace(".wav", ".mp3")
-        ok, err = await _tts_via_elevenlabs(session, diac_text, raw_el)
-        if ok:
-            raw_in = raw_el
-            engine_used = "ElevenLabs"
-        else:
-            err_reason = err
+    if ELEVENLABS_API_KEY and await _tts_via_elevenlabs(session, diac_text, raw_in):
+        engine_used = "ElevenLabs"
 
-    if not engine_used and (not lock_engine or lock_engine == "Gemini TTS") and _get_gemini_tts_keys():
-        ok, err = await _tts_via_gemini_native(session, diac_text, raw_in, is_female=is_female)
-        if ok:
+    if not engine_used:
+        ok_gem, err_reason = await _tts_via_gemini_native(
+            session, diac_text, raw_in, is_female=is_female, exhausted_pairs=exhausted_pairs
+        )
+        if ok_gem:
             engine_used = "Gemini TTS"
-        else:
-            err_reason = err
 
-    # موتور پشتیبان فقط وقتی هیچ کلید اختصاصی (Gemini/ElevenLabs) اصلاً تنظیم نشده باشد
-    if not engine_used and not lock_engine and not ELEVENLABS_API_KEY and not _get_gemini_tts_keys():
-        if HAS_EDGE_TTS and edge_tts is not None:
-            raw_mp3 = raw_in.replace(".wav", ".mp3")
-            v_name = "fa-IR-DilaraNeural" if is_female else "fa-IR-FaridNeural"
-            try:
-                await edge_tts.Communicate(diac_text, voice=v_name, rate="+2%", pitch="+0Hz").save(raw_mp3)
-                if os.path.exists(raw_mp3) and os.path.getsize(raw_mp3) > 500:
-                    raw_in = raw_mp3
-                    engine_used = "Edge TTS"
-            except Exception as e:
-                err_reason = str(e)
+    if not engine_used and allow_edge_fallback and HAS_EDGE_TTS and edge_tts is not None:
+        raw_mp3 = os.path.join(work_dir, f"tts_fb_{int(time.time()*1000)}_{random.randint(10,99)}.mp3")
+        v_name = "fa-IR-DilaraNeural" if is_female else "fa-IR-FaridNeural"
+        try:
+            await edge_tts.Communicate(diac_text, voice=v_name, rate="+2%", pitch="+0Hz").save(raw_mp3)
+            if os.path.exists(raw_mp3) and os.path.getsize(raw_mp3) > 500:
+                raw_in = raw_mp3
+                engine_used = "پشتیبان صوتی"
+        except Exception:
+            pass
 
     if not engine_used or not os.path.exists(raw_in):
-        return 0.0, "", err_reason
+        return 0.0, err_reason
 
     dsp_chain = (
         "aresample=44100,"
@@ -1621,9 +1698,9 @@ async def synthesize_broadcast_tts(
             "-af", dsp_chain,
             "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le", out_wav,
         ])
-        return probe_audio_duration(out_wav), engine_used, ""
+        return probe_audio_duration(out_wav), engine_used
     except Exception as e:
-        return 0.0, "", str(e)
+        return 0.0, str(e)
 
 
 async def prepare_hologram_narration_audio(session: aiohttp.ClientSession, items: list, editorial: dict, work_dir: str) -> dict:
