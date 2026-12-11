@@ -927,7 +927,7 @@ def get_audio_track(work_dir: str, duration: float, mode: str = "news") -> str:
 
 def pipe_frames_to_mp4(frame_iter, out_mp4: str, audio_path: str, fps: int = 25, w: int = 1080, h: int = 1920, loop_audio: bool = True):
     cmd = [
-        "ffmpeg", "-y",
+        "ffmpeg", "-y", "-loglevel", "error",
         "-f", "rawvideo", "-vcodec", "rawvideo",
         "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", str(fps),
         "-i", "-",
@@ -941,13 +941,21 @@ def pipe_frames_to_mp4(frame_iter, out_mp4: str, audio_path: str, fps: int = 25,
         "-c:a", "aac", "-b:a", "160k", "-shortest", "-movflags", "+faststart",
         out_mp4,
     ]
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     try:
         for fr in frame_iter:
             if fr.shape[0] != h or fr.shape[1] != w:
                 fr = cv2.resize(fr, (w, h), interpolation=cv2.INTER_LINEAR)
-            proc.stdin.write(fr.tobytes())
-        proc.stdin.close()
+            try:
+                proc.stdin.write(fr.tobytes())
+            except BrokenPipeError:
+                break
+        if proc.stdin:
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+            proc.stdin = None
     except Exception:
         proc.kill()
         raise
