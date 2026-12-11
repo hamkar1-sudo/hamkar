@@ -1,4 +1,4 @@
-code = r'''import asyncio
+import asyncio
 import base64
 import ctypes.util
 import hashlib
@@ -3534,13 +3534,3 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
-'''
-
-with open("main.py", "w", encoding="utf-8") as f:
-    f.write(code.lstrip())
-
-import ast, py_compile
-ast.parse(code.lstrip())
-py_compile.compile("main.py", doraise=True)
-print("Syntax & bytecode check PASSED!")
-print("File size:", len(code.lstrip()), "bytes | Lines:", len(code.lstrip().splitlines()))
