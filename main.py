@@ -48,7 +48,7 @@ GEMINI_MODELS = [
 TEHRAN_TZ = timezone(timedelta(hours=3, minutes=30))
 ACTIVE_START_HOUR = 9
 ACTIVE_END_HOUR = 23
-ACTIVE_END_MINUTE = 30
+ACTIVE_END_MINUTE = 45
 MAX_RUN_SECONDS = 5 * 3600
 
 BRAND_HANDLE = "@shirazlastnews"
@@ -408,10 +408,10 @@ def get_tehran_now() -> datetime:
 def should_keep_running(boot_time: float) -> bool:
     if (time.time() - boot_time) >= MAX_RUN_SECONDS:
         return False
-    if EVENT_NAME == "workflow_dispatch":
-        return True
-    now = get_tehran_now()
-    return ACTIVE_START_HOUR <= now.hour < ACTIVE_END_HOUR
+    if EVENT_NAME == "schedule":
+        now = get_tehran_now()
+        return (ACTIVE_START_HOUR, 0) <= (now.hour, now.minute) < (ACTIVE_END_HOUR, ACTIVE_END_MINUTE)
+    return True
 
 
 def is_admin(user_id: str) -> bool:
