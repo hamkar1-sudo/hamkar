@@ -46,9 +46,10 @@ GEMINI_MODELS = [
 ]
 
 TEHRAN_TZ = timezone(timedelta(hours=3, minutes=30))
-ACTIVE_START_HOUR = 6
-ACTIVE_END_HOUR = 24
-MAX_RUN_SECONDS = 5 * 3600 + 30 * 60
+ACTIVE_START_HOUR = 9
+ACTIVE_END_HOUR = 23
+ACTIVE_END_MINUTE = 30
+MAX_RUN_SECONDS = 5 * 3600
 
 BRAND_HANDLE = "@shirazlastnews"
 BRAND_TITLE_FA = "آخرین خبرهای شیراز"
