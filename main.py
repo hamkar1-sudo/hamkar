@@ -1626,35 +1626,63 @@ async def synthesize_broadcast_tts(
         return 0.0, "", str(e)
 
 
+def _generate_whoosh_sfx(out_wav: str, dur: float = 0.34):
+    """تولید افکت صوتی سینمایی Whoosh (گذر هوای نرم + بیس ملایم) برای لحظه کات اسلایدها."""
+    sr = 44100
+    n = int(sr * dur)
+    t = np.linspace(0, dur, n, endpoint=False, dtype=np.float32)
+    env = np.sin(np.pi * (t / dur)) ** 1.7
+    rng = np.random.default_rng(101)
+    noise = rng.normal(0.0, 1.0, n).astype(np.float32)
+    # فیلتر نرم روی نویز برای حس گذر هوا بدون تیزی
+    kernel = np.hanning(36).astype(np.float32)
+    kernel /= np.sum(kernel)
+    air = np.convolve(noise, kernel, mode="same")
+    air /= max(1e-5, float(np.max(np.abs(air))))
+    # بیس ملایم سینمایی
+    sweep_f = 155.0 - 95.0 * (t / dur)
+    sub = np.sin(2 * np.pi * np.cumsum(sweep_f) / sr)
+    sig = env * (0.34 * air + 0.24 * sub)
+    pcm = (np.clip(sig, -0.9, 0.9) * 32767.0).astype(np.int16)
+    stereo = np.column_stack([pcm, pcm]).ravel()
+    with wave.open(out_wav, "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(stereo.tobytes())
+
+
 async def prepare_hologram_narration_audio(session: aiohttp.ClientSession, items: list, editorial: dict, work_dir: str) -> dict:
-    """تولید گویندگی جداگانه برای هر اسلاید با کش مقدمه/پایان و قفل کامل روی یک موتور صوتی."""
+    """تولید گویندگی ۲ گوینده متناوب (خبرهای فرد: زن Kore | خبرهای زوج، مقدمه و پایان: مرد Charon) + افکت Whoosh."""
     ed_items = editorial.get("items") or []
     ordinals = ["خَبَرِ اوّل؛", "خَبَرِ دُوُم؛", "خَبَرِ سِوُم؛", "خَبَرِ چَهارُم؛", "خَبَرِ پَنجُم؛", "خَبَرِ شِشُم؛", "خَبَرِ هَفتُم؛", "خَبَرِ هَشتُم؛"]
 
-    segments = [("intro", "شَصت ثانیِه با مُهِم‌ترین اَخبار!", True)]
+    # ساختار ۲ گوینده متناوب: مقدمه (مرد)، خبر ۱ (زن)، خبر ۲ (مرد)، خبر ۳ (زن)، ...، پایان (مرد)
+    segments = [("intro", "شَصت ثانیِه با مُهِم‌ترین اَخبار!", True, False)]
     for idx, ed in enumerate(ed_items):
         ord_p = ordinals[idx] if idx < len(ordinals) else f"خَبَرِ {idx + 1}؛"
         sp = apply_pronunciation_dict(ed.get("spoken_text") or ed.get("display_headline") or "")
-        segments.append((f"خبر {to_persian_digits(str(idx + 1))}", f"{ord_p} {sp}.", False))
-    segments.append(("outro", "بَرایِ مُهِم‌ترین خَبَرهایِ ایران و شیراز فالو کُنید.", True))
+        is_fem = (idx % 2 == 0)  # idx=0 (خبر اول) زن، idx=1 (خبر دوم) مرد، ...
+        segments.append((f"خبر {to_persian_digits(str(idx + 1))}", f"{ord_p} {sp}.", False, is_fem))
+    segments.append(("outro", "بَرایِ مُهِم‌ترین خَبَرهایِ ایران و شیراز فالو کُنید.", True, False))
 
     has_dedicated = bool(ELEVENLABS_API_KEY or _get_gemini_tts_keys())
     locked_engine = ""
     seg_wavs = []
     seg_durs = []
-    voice_prof = CONFIG.get("tts_profile", "studio_baritone")
+    whoosh_wav = os.path.join(work_dir, "whoosh_sfx.wav")
+    _generate_whoosh_sfx(whoosh_wav, dur=0.34)
 
-    for k, (seg_label, sc_txt, cacheable) in enumerate(segments):
+    for k, (seg_label, sc_txt, cacheable, seg_female) in enumerate(segments):
         w_p = os.path.join(work_dir, f"nar_{k:02d}.wav")
         cache_key = None
         dur = 0.0
         eng = ""
         err_msg = ""
 
-        # استفاده از کش مقدمه و پایان در همان شیفت برای صرفه‌جویی در سهمیه Gemini
         if cacheable:
             eng_hint = locked_engine or ("ElevenLabs" if ELEVENLABS_API_KEY else ("Gemini TTS" if _get_gemini_tts_keys() else "Edge TTS"))
-            ck = hashlib.md5(f"{eng_hint}|{voice_prof}|{ELEVENLABS_VOICE_ID}|{sc_txt}".encode("utf-8")).hexdigest()
+            ck = hashlib.md5(f"dual2|{eng_hint}|{seg_female}|{ELEVENLABS_VOICE_ID}|{sc_txt}".encode("utf-8")).hexdigest()
             cached_p = _TTS_CACHE.get(ck)
             if cached_p and os.path.exists(cached_p) and os.path.getsize(cached_p) > 2000:
                 shutil.copy(cached_p, w_p)
@@ -1664,11 +1692,17 @@ async def prepare_hologram_narration_audio(session: aiohttp.ClientSession, items
 
         if dur <= 0.3:
             if k > 0:
-                await asyncio.sleep(2.2 if (locked_engine == "Gemini TTS" or (not locked_engine and not ELEVENLABS_API_KEY)) else 0.4)
-            dur, eng, err_msg = await synthesize_broadcast_tts(
-                session, sc_txt, w_p, work_dir,
-                already_diacritized=True, lock_engine=locked_engine,
-            )
+                await asyncio.sleep(2.0 if (locked_engine == "Gemini TTS" or (not locked_engine and not ELEVENLABS_API_KEY)) else 0.4)
+            prev_prof = CONFIG.get("tts_profile", "studio_baritone")
+            CONFIG["tts_profile"] = "studio_anchor_f" if seg_female else "studio_baritone"
+            try:
+                dur, eng, err_msg = await synthesize_broadcast_tts(
+                    session, sc_txt, w_p, work_dir,
+                    already_diacritized=True, lock_engine=locked_engine,
+                )
+            finally:
+                CONFIG["tts_profile"] = prev_prof
+
             if dur > 0.3 and cacheable and cache_key and os.path.exists(w_p):
                 cache_file = os.path.join(TMP_ROOT, f"tts_cache_{cache_key}.wav")
                 try:
@@ -1696,20 +1730,32 @@ async def prepare_hologram_narration_audio(session: aiohttp.ClientSession, items
 
         padded = os.path.join(work_dir, f"nar_pad_{k:02d}.wav")
         if k == 0:
-            target_d = max(2.1, min(3.4, dur + 0.32))
+            target_d = max(2.2, min(3.3, dur + 0.30))
             delay_ms = 100
         elif k == len(segments) - 1:
-            target_d = max(2.6, dur + 0.45)
-            delay_ms = 100
+            target_d = max(2.8, dur + 0.48)
+            delay_ms = 120
         else:
-            target_d = max(3.3, dur + 0.50)
-            delay_ms = 160
+            target_d = max(3.4, dur + 0.48)
+            delay_ms = 180
 
-        run_ffmpeg([
-            "ffmpeg", "-y", "-i", w_p,
-            "-af", f"adelay={delay_ms}|{delay_ms},apad=whole_dur={target_d:.2f}",
-            "-ar", "44100", "-ac", "2", padded,
-        ])
+        if k > 0:
+            # افزودن افکت Whoosh نرم در شروع هر کات اسلاید
+            run_ffmpeg([
+                "ffmpeg", "-y",
+                "-i", w_p, "-i", whoosh_wav,
+                "-filter_complex",
+                f"[0:a]adelay={delay_ms}|{delay_ms},apad=whole_dur={target_d:.2f}[v];"
+                f"[1:a]volume=0.75,apad=whole_dur={target_d:.2f}[sfx];"
+                f"[v][sfx]amix=inputs=2:duration=first:dropout_transition=0[out]",
+                "-map", "[out]", "-ar", "44100", "-ac", "2", padded,
+            ])
+        else:
+            run_ffmpeg([
+                "ffmpeg", "-y", "-i", w_p,
+                "-af", f"adelay={delay_ms}|{delay_ms},apad=whole_dur={target_d:.2f}",
+                "-ar", "44100", "-ac", "2", padded,
+            ])
         seg_wavs.append(padded)
         seg_durs.append(target_d)
 
@@ -1721,6 +1767,21 @@ async def prepare_hologram_narration_audio(session: aiohttp.ClientSession, items
     voice_full = os.path.join(work_dir, "voice_full.wav")
     run_ffmpeg(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", list_f, "-c", "copy", voice_full])
 
+    # محاسبه پالس موج‌نمای صوتی زنده برای اکولایزر هدر بالا
+    pulse_levels = []
+    try:
+        with wave.open(voice_full, "rb") as wf:
+            raw = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16).astype(np.float32)
+            if wf.getnchannels() == 2:
+                raw = raw.reshape(-1, 2).mean(axis=1)
+            step = max(1, wf.getframerate() // 25)
+            for pos in range(0, len(raw), step):
+                chunk = raw[pos:pos + step]
+                rms = float(np.sqrt(np.mean(chunk * chunk))) / 9000.0 if len(chunk) else 0.0
+                pulse_levels.append(min(1.0, max(0.08, rms)))
+    except Exception:
+        pulse_levels = []
+
     bg_music = get_audio_track(work_dir, total_sec + 2.0, mode="hologram")
     mixed_wav = os.path.join(work_dir, "holo_mixed.wav")
     run_ffmpeg([
@@ -1730,7 +1791,14 @@ async def prepare_hologram_narration_audio(session: aiohttp.ClientSession, items
         "-filter_complex", "[0:a]volume=1.85[v];[1:a]volume=0.20[m];[v][m]amix=inputs=2:duration=first:dropout_transition=1,alimiter=limit=0.95[out]",
         "-map", "[out]", "-ar", "44100", "-ac", "2", "-t", f"{total_sec:.2f}", mixed_wav,
     ])
-    return {"audio_path": mixed_wav, "durs": seg_durs, "loop_audio": False, "narrated": True, "engine": locked_engine or "اختصاصی"}
+    return {
+        "audio_path": mixed_wav,
+        "durs": seg_durs,
+        "loop_audio": False,
+        "narrated": True,
+        "engine": f"{locked_engine or 'Gemini TTS'} (۲ گوینده)",
+        "pulses": pulse_levels,
+    }
 
 
 # ==================== ۱. کارت استوری (۹:۱۶) و کارت پست/کاور گرید (۴:۵) ====================
@@ -1740,7 +1808,6 @@ def render_news_card_sync(photo_path: str, badge: str, headline: str, source_nam
     jnow = jdatetime.datetime.fromgregorian(datetime=get_tehran_now())
     date_str = to_persian_digits(f"{JALALI_WEEKDAYS[jnow.weekday()]} {jnow.day} {JALALI_MONTHS[jnow.month]} {jnow.year}")
 
-    # اگر قالب استوری پیج در مخزن موجود باشد
     story_frame_p = find_repo_story_frame() if fmt == "story" else ""
     if story_frame_p:
         base = Image.new("RGBA", (w, h), th["bg"] + (255,))
@@ -1762,7 +1829,6 @@ def render_news_card_sync(photo_path: str, badge: str, headline: str, source_nam
         base.convert("RGB").save(out_p, "JPEG", quality=93)
         return out_p
 
-    # طراحی رسمی مستقل (هم برای پست ۴:۵ / کاور گرید، هم استوری)
     canvas = Image.new("RGBA", (w, h), th["bg"] + (255,))
     if photo_path and os.path.exists(photo_path):
         bg_photo = fit_cover(Image.open(photo_path).convert("RGB"), w, h).convert("RGBA")
@@ -1793,7 +1859,6 @@ def render_news_card_sync(photo_path: str, badge: str, headline: str, source_nam
     draw_rtl_text(d, (w - 56, 78), BRAND_TITLE_FA, load_font("bold", 38), (255, 255, 255, 255), align="right")
     draw_rtl_text(d, (w - 56, 130), date_str, load_font("regular", 28), th["subtext"] + (235,), align="right", shadow=False)
 
-    # برچسب رنگی خبر
     badge_y = int(h * 0.57) if fmt == "story" else int(h * 0.52)
     b_txt = badge or "خبر شیراز"
     bw, _ = measure_text(d, b_txt, load_font("bold", 36))
@@ -1801,7 +1866,6 @@ def render_news_card_sync(photo_path: str, badge: str, headline: str, source_nam
     d.rounded_rectangle([(bx1, badge_y), (w - 64, badge_y + 68)], radius=16, fill=th["badge_bg"] + (255,))
     draw_rtl_text(d, ((bx1 + w - 64) // 2, badge_y + 12), b_txt, load_font("bold", 36), th["badge_text"] + (255,), align="center", shadow=False)
 
-    # تیتر اصلی
     title_top = badge_y + 92
     title_bot = h - 180
     d.rectangle([(w - 76, title_top + 10), (w - 64, title_bot - 10)], fill=th["accent"] + (255,))
@@ -1810,7 +1874,6 @@ def render_news_card_sync(photo_path: str, badge: str, headline: str, source_nam
         th["text"] + (255,), max_size=74 if fmt == "story" else 64, min_size=34, max_lines=4, align="right",
     )
 
-    # فوتر
     d.line([(60, h - 125), (w - 60, h - 125)], fill=(255, 255, 255, 65), width=2)
     draw_rtl_text(d, (64, h - 98), BRAND_HANDLE, load_font("bold", 34), th["accent"] + (255,), align="left", shadow=False, is_rtl=False)
     if source_name:
@@ -1821,21 +1884,76 @@ def render_news_card_sync(photo_path: str, badge: str, headline: str, source_nam
     return out_p
 
 
-# ==================== ۲. ریلز جمع‌بندی ۶ سبکی (شامل سبک ۶ هولوگرام + گوینده) ====================
-def _warp_perspective_card(card_rgba: Image.Image, angle_deg: float) -> Image.Image:
-    """ایجاد چرخش سه‌بعدی نرم (3D Tilt) روی کارت شیشه‌ای سبک هولوگرام."""
-    arr = np.array(card_rgba, dtype=np.uint8)
-    ch, cw = arr.shape[:2]
-    rad = math.radians(angle_deg)
-    shift = int(abs(math.sin(rad)) * 46)
-    src = np.float32([[0, 0], [cw, 0], [cw, ch], [0, ch]])
-    if angle_deg >= 0:
-        dst = np.float32([[shift, 14], [cw - 6, 0], [cw - 6, ch], [shift, ch - 14]])
-    else:
-        dst = np.float32([[6, 0], [cw - shift, 14], [cw - shift, ch - 14], [6, ch]])
-    M = cv2.getPerspectiveTransform(src, dst)
-    warped = cv2.warpPerspective(arr, M, (cw, ch), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0, 0))
-    return Image.fromarray(warped, mode="RGBA")
+# ==================== ۲. ریلز جمع‌بندی ۶ سبکی (فرمت نهایی هولوگرام + ۲ گوینده + هایلایت قرمز) ====================
+def _draw_highlighted_headline_in_box(draw: ImageDraw.ImageDraw, box: tuple, headline: str):
+    """رسم تیتر چندخطی راست‌چین با هایلایت کادر قرمز روی ۲ کلمه کلیدی اول (دقیقاً مطابق قالب برودکست)."""
+    x1, y1, x2, y2 = box
+    bw = x2 - x1
+    bh = y2 - y1
+    clean_t = strip_emojis_for_font(headline)
+    if not clean_t:
+        return
+    words = clean_t.split()
+    hl_count = 2 if len(words) >= 4 else (1 if len(words) >= 2 else 0)
+
+    chosen_font = load_font("display", 34)
+    chosen_lines = [words]
+    for sz in range(58, 30, -2):
+        fnt = load_font("display", sz)
+        lines = []
+        cur = []
+        cur_w = 0
+        space_w, _ = measure_text(draw, " ", fnt)
+        for idx, w_tok in enumerate(words):
+            tw, _ = measure_text(draw, w_tok, fnt)
+            extra = 16 if idx < hl_count else 0
+            add_w = (space_w if cur else 0) + tw + extra
+            if cur and cur_w + add_w > bw:
+                lines.append(cur)
+                cur = [(idx, w_tok, tw)]
+                cur_w = tw + extra
+            else:
+                cur.append((idx, w_tok, tw))
+                cur_w += add_w
+        if cur:
+            lines.append(cur)
+        _, lh = measure_text(draw, "آگشیراز", fnt)
+        step = int(lh * 1.38)
+        if len(lines) <= 4 and step * len(lines) <= bh:
+            chosen_font = fnt
+            chosen_lines = lines
+            break
+
+    _, lh = measure_text(draw, "آگشیراز", chosen_font)
+    step = int(lh * 1.38)
+    total_h = step * len(chosen_lines)
+    start_y = int(y1 + max(0, (bh - total_h) // 2))
+    space_w, _ = measure_text(draw, " ", chosen_font)
+
+    for li, ln_tokens in enumerate(chosen_lines):
+        ly = start_y + li * step
+        cx = x2
+        for idx, w_tok, tw in ln_tokens:
+            is_hl = idx < hl_count
+            if is_hl:
+                pad_h = 8
+                box_x2 = cx
+                box_x1 = cx - tw - pad_h * 2
+                draw.rounded_rectangle(
+                    [(box_x1, ly - 4), (box_x2, ly + lh + 10)],
+                    radius=10, fill=(214, 24, 34, 255),
+                )
+                draw_rtl_text(
+                    draw, (cx - pad_h, ly), w_tok, chosen_font,
+                    fill=(255, 255, 255, 255), align="right", shadow=False,
+                )
+                cx = box_x1 - space_w
+            else:
+                draw_rtl_text(
+                    draw, (cx, ly), w_tok, chosen_font,
+                    fill=(255, 255, 255, 255), align="right", shadow=True,
+                )
+                cx -= (tw + space_w)
 
 
 def build_daily_summary_reel_sync(items: list, style_key: str = "broadcast", narration: dict = None, editorial: dict = None) -> str:
@@ -1844,6 +1962,7 @@ def build_daily_summary_reel_sync(items: list, style_key: str = "broadcast", nar
     selected = items[:8]
     ed_items = (editorial or {}).get("items") or []
     n_news = len(selected)
+    pulses = (narration or {}).get("pulses") or []
 
     gw, gh = 135, 240
     gy_grid, gx_grid = np.mgrid[0:gh, 0:gw].astype(np.float32)
@@ -1857,9 +1976,9 @@ def build_daily_summary_reel_sync(items: list, style_key: str = "broadcast", nar
         d1 = np.exp(-((gx_norm - c1x) ** 2 + ((gy_norm - c1y) * 1.45) ** 2) / 0.18)
         d2 = np.exp(-((gx_norm - c2x) ** 2 + ((gy_norm - c2y) * 1.45) ** 2) / 0.22)
         if cyan_mode:
-            r = np.clip(8.0 + d1 * 28.0 + d2 * 18.0, 0, 255)
-            g = np.clip(14.0 + d1 * 88.0 + d2 * 45.0, 0, 255)
-            b = np.clip(28.0 + d1 * 120.0 + d2 * 92.0, 0, 255)
+            r = np.clip(12.0 + d1 * 34.0 + d2 * 22.0, 0, 255)
+            g = np.clip(18.0 + d1 * 76.0 + d2 * 44.0, 0, 255)
+            b = np.clip(32.0 + d1 * 110.0 + d2 * 82.0, 0, 255)
         else:
             r = np.clip(13.0 + d1 * (tint_rgb[0] * 0.42) + d2 * 22.0, 0, 255)
             g = np.clip(16.0 + d1 * (tint_rgb[1] * 0.42) + d2 * 38.0, 0, 255)
@@ -1883,35 +2002,33 @@ def build_daily_summary_reel_sync(items: list, style_key: str = "broadcast", nar
         out[y1:y2, x1:x2] = (glass * mask_arr + out[y1:y2, x1:x2] * (1.0 - mask_arr)).astype(np.uint8)
         return Image.fromarray(out).convert("RGBA")
 
-    def draw_broadcast_wipe(frame_rgba: Image.Image, mode: str, progress: float):
+    def draw_broadcast_wipe(frame_rgba: Image.Image, mode: str, progress: float, stripe_rgb=(204, 18, 28)):
         d = ImageDraw.Draw(frame_rgba)
         slant, stripe_w = 260, 88
-        charcoal, crimson = (18, 20, 25, 255), (204, 18, 28, 255)
+        charcoal = (18, 20, 25, 255)
+        stripe_c = stripe_rgb + (255,)
         if mode == "in":
             lead_x = int(1380 - 1500 * (progress ** 1.35))
-            d.polygon([(lead_x, 0), (lead_x + stripe_w, 0), (lead_x + stripe_w - slant, h), (lead_x - slant, h)], fill=crimson)
+            d.polygon([(lead_x, 0), (lead_x + stripe_w, 0), (lead_x + stripe_w - slant, h), (lead_x - slant, h)], fill=stripe_c)
             d.polygon([(lead_x + stripe_w, 0), (w + 400, 0), (w + 400, h), (lead_x + stripe_w - slant, h)], fill=charcoal)
         else:
             trail_x = int(1460 - 1540 * (progress ** 0.78))
             d.polygon([(-400, 0), (trail_x - stripe_w, 0), (trail_x - stripe_w - slant, h), (-400, h)], fill=charcoal)
-            d.polygon([(trail_x - stripe_w, 0), (trail_x, 0), (trail_x - slant, h), (trail_x - stripe_w - slant, h)], fill=crimson)
+            d.polygon([(trail_x - stripe_w, 0), (trail_x, 0), (trail_x - slant, h), (trail_x - stripe_w - slant, h)], fill=stripe_c)
 
-    def draw_laser_wipe(frame_rgba: Image.Image, progress: float):
-        d = ImageDraw.Draw(frame_rgba)
-        lx = int(-120 + (w + 240) * progress)
-        d.line([(lx, 0), (lx - 140, h)], fill=(56, 224, 255, 190), width=26)
-        d.line([(lx, 0), (lx - 140, h)], fill=(255, 232, 128, 245), width=8)
-
-    # ذرات نورانی معلق برای سبک هولوگرام
+    # ذرات بوکه رنگی معلق (فیروزه‌ای، طلایی، قرمز و سفید) برای سبک ۶
     rng_p = random.Random(42)
-    particles = [(rng_p.randint(20, w - 20), rng_p.randint(20, h - 20), rng_p.uniform(25, 70), rng_p.randint(3, 8)) for _ in range(38)]
+    bokeh_palette = [(56, 224, 255, 135), (250, 204, 21, 145), (235, 55, 65, 130), (240, 245, 255, 110)]
+    particles = [
+        (rng_p.randint(20, w - 20), rng_p.randint(20, h - 20), rng_p.uniform(22, 62), rng_p.randint(4, 10), bokeh_palette[i % 4])
+        for i in range(44)
+    ]
 
     def draw_holo_particles(frame_rgba: Image.Image, t_sec: float):
         d = ImageDraw.Draw(frame_rgba)
-        for px, py, spd, rad in particles:
+        for px, py, spd, rad, col in particles:
             ny = int((py - t_sec * spd) % h)
-            nx = int((px + 18 * math.sin(t_sec * 1.4 + py * 0.02)) % w)
-            col = (56, 224, 255, 125) if (rad % 2 == 0) else (250, 204, 21, 130)
+            nx = int((px + 20 * math.sin(t_sec * 1.3 + py * 0.02)) % w)
             d.ellipse([(nx - rad, ny - rad), (nx + rad, ny + rad)], fill=col)
 
     vignette = Image.new("RGBA", (w, h), (0, 0, 0, 0))
@@ -1934,7 +2051,6 @@ def build_daily_summary_reel_sync(items: list, style_key: str = "broadcast", nar
     date_str = to_persian_digits(f"{JALALI_WEEKDAYS[jnow.weekday()]} {jnow.day} {JALALI_MONTHS[jnow.month]} {jnow.year}")
     clock_str = to_persian_digits(get_tehran_now().strftime("%H:%M"))
 
-    # زمان‌بندی دقیق هر اسلاید (در سبک ۶ دقیقاً منطبق بر طول صوت گوینده)
     if narration and narration.get("durs") and len(narration["durs"]) == n_news + 2:
         intro_dur = float(narration["durs"][0])
         slide_durs = [float(x) for x in narration["durs"][1:-1]]
@@ -1943,14 +2059,14 @@ def build_daily_summary_reel_sync(items: list, style_key: str = "broadcast", nar
         default_slide_d = 3.5 if style_key == "kinetic" else 4.6
         intro_dur = 2.4
         slide_durs = [default_slide_d] * n_news
-        outro_dur = 2.3
+        outro_dur = 2.6
 
-    # --- مقدمه ---
+    # --- مقدمه («گزارش صوتی و تصویری» + «۶۰ ثانیه با مهم‌ترین اخبار») ---
     intro_box = (66, 610, w - 66, 1270)
     intro_ov = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     idraw = ImageDraw.Draw(intro_ov)
     accent_main = (56, 224, 255) if style_key == "hologram" else (204, 18, 28)
-    idraw.rounded_rectangle(intro_box, radius=36, outline=accent_main + (135,), width=3)
+    idraw.rounded_rectangle(intro_box, radius=36, outline=accent_main + (155,), width=3)
     idraw.rectangle([(w - 92, 665), (w - 80, 1215)], fill=accent_main + (255,))
     if logo_img:
         lg = logo_img.copy()
@@ -1958,12 +2074,12 @@ def build_daily_summary_reel_sync(items: list, style_key: str = "broadcast", nar
         intro_ov.alpha_composite(lg, ((w - lg.width) // 2, 360))
     else:
         draw_quran_gate_fallback(idraw, (w - 130) // 2, 360, 130)
-    idraw.polygon([(340, 566), (760, 566), (732, 636), (312, 636)], fill=(204, 18, 28, 255))
-    draw_rtl_text(idraw, (536, 578), "بسته خبری روزانه", load_font("bold", 38), (255, 255, 255, 255), align="center", shadow=False)
-    draw_rtl_text(idraw, (w // 2, 720), "۶۰ ثانیه با مهم‌ترین اخبار", load_font("display", 88), (255, 255, 255, 255), align="center")
+    idraw.polygon([(310, 566), (790, 566), (762, 636), (282, 636)], fill=(204, 18, 28, 255))
+    draw_rtl_text(idraw, (536, 578), "گزارش صوتی و تصویری", load_font("bold", 38), (255, 255, 255, 255), align="center", shadow=False)
+    draw_rtl_text(idraw, (w // 2, 718), "۶۰ ثانیه با مهم‌ترین اخبار", load_font("display", 86), (255, 255, 255, 255), align="center")
     draw_rtl_text(idraw, (w // 2, 875), date_str, load_font("bold", 40), (210, 218, 232, 255), align="center", shadow=False)
     idraw.line([(210, 965), (w - 210, 965)], fill=(255, 255, 255, 55), width=2)
-    draw_rtl_text(idraw, (w // 2, 1015), "مرور سریع  مهم‌ترین خبرهای ایران و شیراز", load_font("bold", 36), (242, 200, 68, 255), align="center", shadow=False)
+    draw_rtl_text(idraw, (w // 2, 1015), "مرور سریع مهم‌ترین اخبار ایران و شیراز", load_font("bold", 36), (242, 200, 68, 255), align="center", shadow=False)
     draw_rtl_text(idraw, (w // 2, 1140), BRAND_HANDLE, load_font("bold", 36), (205, 212, 224, 255), align="center", shadow=False, is_rtl=False)
 
     # --- اسلایدهای خبرها ---
@@ -1971,26 +2087,30 @@ def build_daily_summary_reel_sync(items: list, style_key: str = "broadcast", nar
     card_box_base = (52, 1225, w - 52, 1655)
     cb_w = card_box_base[2] - card_box_base[0]
     cb_h = card_box_base[3] - card_box_base[1]
+    holo_border_cycle = [(56, 224, 255), (250, 204, 21), (225, 38, 48)]
 
     for idx, item in enumerate(selected, start=1):
         disp_hl = (ed_items[idx - 1].get("display_headline") if idx - 1 < len(ed_items) else item["headline"]) or item["headline"]
         photo_p = item.get("photo")
         photo_arr = None
         photo_pil = None
+        photo_blur_arr = None
         if photo_p and os.path.exists(photo_p):
             photo_pil = Image.open(photo_p).convert("RGB")
             photo_arr = np.array(fit_cover(photo_pil, 1220, 2168), dtype=np.uint8)
+            blur_bg = fit_cover(photo_pil, 270, 480).filter(ImageFilter.GaussianBlur(14))
+            photo_blur_arr = cv2.resize(np.array(blur_bg, dtype=np.uint8), (1220, 2168), interpolation=cv2.INTER_LINEAR)
 
         tag_txt = strip_emojis_for_font(item.get("tag", "خبر شیراز")) or "خبر شیراز"
-        accent_c = (56, 224, 255) if style_key == "hologram" else (
+        border_c = holo_border_cycle[(idx - 1) % 3] if style_key == "hologram" else (
             (214, 22, 34) if ("فوری" in tag_txt or "حادثه" in tag_txt) else (204, 18, 28)
         )
 
-        # کارت شیشه‌ای تیتر برای سبک‌های broadcast و hologram
+        # کارت استاندارد برای سایر سبک‌ها
         card_content = Image.new("RGBA", (cb_w, cb_h), (0, 0, 0, 0))
         cd = ImageDraw.Draw(card_content)
-        cd.rounded_rectangle([(0, 0), (cb_w - 1, cb_h - 1)], radius=34, outline=accent_c + (155,), width=3)
-        cd.rounded_rectangle([(cb_w - 28, 34), (cb_w - 14, cb_h - 34)], radius=7, fill=accent_c + (255,))
+        cd.rounded_rectangle([(0, 0), (cb_w - 1, cb_h - 1)], radius=34, outline=border_c + (155,), width=3)
+        cd.rounded_rectangle([(cb_w - 28, 34), (cb_w - 14, cb_h - 34)], radius=7, fill=border_c + (255,))
         cd.polygon([(cb_w - 310, 26), (cb_w - 46, 26), (cb_w - 46, 82), (cb_w - 332, 82)], fill=(204, 18, 28, 255))
         draw_centered_block_in_box(
             cd, (cb_w - 312, 30, cb_w - 50, 78), tag_txt, "bold", (255, 255, 255, 255),
@@ -2003,39 +2123,55 @@ def build_daily_summary_reel_sync(items: list, style_key: str = "broadcast", nar
             max_size=60, min_size=30, max_lines=3, align="right", pad_x=12, pad_y=6, shadow=True,
         )
 
-        # کارت تصویری سه‌بعدی برای سبک هولوگرام
+        # کارت مرکزی یکپارچه سبک ۶ (عکس بالا + برچسب قرمز راست + نشان خبر ۰۱ چپ + تیتر با هایلایت قرمز)
         holo_card = None
+        holo_box = (52, 240, w - 52, 1630)
         if style_key == "hologram":
-            hc_w, hc_h = 920, 820
-            hc = Image.new("RGBA", (hc_w, hc_h), (14, 24, 42, 220))
-            if photo_pil is not None:
-                p_fit = fit_cover(photo_pil, hc_w - 28, hc_h - 28).convert("RGBA")
-                mask_r = Image.new("L", (hc_w - 28, hc_h - 28), 0)
-                ImageDraw.Draw(mask_r).rounded_rectangle([(0, 0), (hc_w - 29, hc_h - 29)], radius=28, fill=255)
-                hc.paste(p_fit, (14, 14), mask_r)
-            else:
-                hcd = ImageDraw.Draw(hc)
-                draw_rtl_text(hcd, (hc_w // 2, hc_h // 2 - 40), BRAND_TITLE_FA, load_font("display", 72), (56, 224, 255, 230), align="center")
+            hw = holo_box[2] - holo_box[0]
+            hh = holo_box[3] - holo_box[1]
+            hc = Image.new("RGBA", (hw, hh), (14, 18, 28, 232))
             hcd = ImageDraw.Draw(hc)
-            hcd.rounded_rectangle([(4, 4), (hc_w - 5, hc_h - 5)], radius=32, outline=(56, 224, 255, 225), width=5)
-            hcd.rounded_rectangle([(12, 12), (hc_w - 13, hc_h - 13)], radius=28, outline=(250, 204, 21, 140), width=2)
+            img_box = (24, 24, hw - 24, 835)
+            if photo_pil is not None:
+                p_fit = fit_cover(photo_pil, img_box[2] - img_box[0], img_box[3] - img_box[1]).convert("RGBA")
+                m_img = Image.new("L", (img_box[2] - img_box[0], img_box[3] - img_box[1]), 0)
+                ImageDraw.Draw(m_img).rounded_rectangle([(0, 0), (img_box[2] - img_box[0] - 1, img_box[3] - img_box[1] - 1)], radius=26, fill=255)
+                hc.paste(p_fit, (img_box[0], img_box[1]), m_img)
+            else:
+                draw_rtl_text(hcd, (hw // 2, 390), BRAND_TITLE_FA, load_font("display", 72), border_c + (235,), align="center")
+
+            # برچسب قرمز دسته خبر (راست) و نشان شماره خبر (چپ)
+            hcd.rounded_rectangle([(hw - 355, 868), (hw - 32, 926)], radius=14, fill=(214, 24, 34, 255))
+            draw_centered_block_in_box(
+                hcd, (hw - 350, 870, hw - 37, 924), tag_txt, "bold", (255, 255, 255, 255),
+                max_size=28, min_size=18, max_lines=1, align="center", pad_x=8, pad_y=2, shadow=False,
+            )
+            num_badge = to_persian_digits(f"خبر {idx:02d}")
+            hcd.rounded_rectangle([(32, 868), (225, 926)], radius=14, fill=(22, 28, 42, 245), outline=border_c + (210,), width=2)
+            draw_rtl_text(hcd, (128, 880), num_badge, load_font("bold", 28), (235, 242, 252, 255), align="center", shadow=False)
+
+            # تیتر با هایلایت قرمز کلمات کلیدی
+            _draw_highlighted_headline_in_box(hcd, (38, 955, hw - 38, hh - 34), disp_hl)
+
+            # کادر نئونی رنگی دور کارت مرکزی
+            hcd.rounded_rectangle([(2, 2), (hw - 3, hh - 3)], radius=36, outline=border_c + (245,), width=5)
             holo_card = hc
 
-        # هدر برودکست بالا
-        hud_top = Image.new("RGBA", (w, 260), (0, 0, 0, 0))
+        # هدر ثابت بالا
+        hud_top = Image.new("RGBA", (w, 230), (0, 0, 0, 0))
         hd = ImageDraw.Draw(hud_top)
         if logo_img:
             lg = logo_img.copy()
-            lg.thumbnail((110, 82), Image.Resampling.LANCZOS)
+            lg.thumbnail((96, 72), Image.Resampling.LANCZOS)
             hud_top.alpha_composite(lg, (52, 102))
         else:
-            draw_quran_gate_fallback(hd, 52, 102, 78)
-        draw_rtl_text(hd, (172, 128), BRAND_HANDLE, load_font("bold", 28), (235, 240, 248, 220), align="left", shadow=True, is_rtl=False)
+            draw_quran_gate_fallback(hd, 52, 102, 72)
+        draw_rtl_text(hd, (162, 126), BRAND_HANDLE, load_font("bold", 28), (242, 246, 252, 235), align="left", shadow=True, is_rtl=False)
 
         cnt_str = to_persian_digits(f"{idx:02d} / {n_news:02d}")
-        hd.rounded_rectangle([(w - 260, 106), (w - 48, 174)], radius=34, fill=(16, 18, 24, 210), outline=accent_c + (140,), width=2)
-        hd.ellipse([(w - 92, 128), (w - 68, 152)], fill=(220, 28, 38, 255))
-        draw_rtl_text(hd, (w - 175, 120), cnt_str, load_font("bold", 34), (255, 255, 255, 255), align="center", shadow=False, is_rtl=False)
+        hd.rounded_rectangle([(w - 260, 104), (w - 48, 172)], radius=34, fill=(16, 18, 24, 215), outline=border_c + (185,), width=2)
+        hd.ellipse([(w - 92, 126), (w - 68, 150)], fill=(220, 28, 38, 255))
+        draw_rtl_text(hd, (w - 175, 118), cnt_str, load_font("bold", 34), (255, 255, 255, 255), align="center", shadow=False, is_rtl=False)
 
         if style_key == "live":
             hd.rounded_rectangle([(w // 2 - 110, 108), (w // 2 + 110, 172)], radius=14, fill=(214, 18, 28, 240))
@@ -2045,23 +2181,34 @@ def build_daily_summary_reel_sync(items: list, style_key: str = "broadcast", nar
             "headline": disp_hl,
             "tag": tag_txt,
             "photo_arr": photo_arr,
+            "photo_blur_arr": photo_blur_arr,
             "photo_pil": photo_pil,
             "holo_card": holo_card,
-            "accent": accent_c,
+            "accent": border_c,
             "card_content": card_content,
             "hud_top": hud_top,
             "dur": slide_durs[idx - 1],
         })
 
-    # --- پایان ---
-    outro_box = (72, 690, w - 72, 1210)
-    outro_ov = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    od = ImageDraw.Draw(outro_ov)
-    od.rounded_rectangle(outro_box, radius=36, outline=accent_main + (135,), width=3)
-    draw_rtl_text(od, (w // 2, 755), BRAND_TITLE_FA, load_font("display", 82), (255, 255, 255, 255), align="center")
-    draw_rtl_text(od, (w // 2, 895), "برای پیگیری لحظه‌ای اخبار ایران و شیراز فالو کنید", load_font("bold", 36), (210, 218, 232, 255), align="center", shadow=False)
-    od.rounded_rectangle([(255, 1005), (825, 1115)], radius=24, fill=(204, 18, 28, 255))
-    draw_rtl_text(od, (w // 2, 1034), BRAND_HANDLE, load_font("bold", 46), (255, 255, 255, 255), align="center", shadow=False, is_rtl=False)
+    # --- پایان تعاملی (سؤال کامنت + دکمه انیمیشنی فالو کنید + -> دنبال شد) ---
+    outro_box = (66, 610, w - 66, 1290)
+    outro_base = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    od = ImageDraw.Draw(outro_base)
+    od.rounded_rectangle(outro_box, radius=36, outline=(250, 204, 21, 165) if style_key == "hologram" else accent_main + (145,), width=3)
+    if logo_img:
+        lg = logo_img.copy()
+        lg.thumbnail((150, 115), Image.Resampling.LANCZOS)
+        outro_base.alpha_composite(lg, ((w - lg.width) // 2, 435))
+    else:
+        draw_quran_gate_fallback(od, (w - 120) // 2, 435, 115)
+
+    # باکس سؤال کامنت‌گیر بالای اسلاید پایان
+    od.rounded_rectangle([(104, 650), (w - 104, 785)], radius=20, fill=(255, 255, 255, 18), outline=(250, 204, 21, 145), width=2)
+    draw_rtl_text(od, (w // 2, 672), "نظر شما در کامنت‌ها:", load_font("bold", 30), (250, 204, 21, 255), align="center", shadow=False)
+    draw_rtl_text(od, (w // 2, 720), "کدوم خبر امروز مهم‌تر بود؟ شماره‌شو کامنت کن!", load_font("bold", 34), (255, 255, 255, 255), align="center", shadow=False)
+
+    draw_rtl_text(od, (w // 2, 835), BRAND_TITLE_FA, load_font("display", 82), (255, 255, 255, 255), align="center")
+    draw_rtl_text(od, (w // 2, 960), "برای پیگیری مهم‌ترین خبرهای ایران و شیراز فالو کنید", load_font("bold", 34), (210, 218, 232, 255), align="center", shadow=False)
 
     total_sec = intro_dur + sum(s["dur"] for s in news_slides) + outro_dur
     if narration and narration.get("audio_path") and os.path.exists(narration["audio_path"]):
@@ -2088,26 +2235,44 @@ def build_daily_summary_reel_sync(items: list, style_key: str = "broadcast", nar
                 fw = max(10, int(seg_w * max(0.0, min(1.0, frac))))
                 pd.rounded_rectangle([(sx1, bar_y), (sx1 + fw, bar_y + bar_h)], radius=5, fill=active_col)
 
+    def draw_header_equalizer(frame_rgba: Image.Image, f_idx: int, t_sec: float):
+        """موج‌نمای زنده صوتی در هدر بالا هماهنگ با صدای گوینده."""
+        ed = ImageDraw.Draw(frame_rgba)
+        lvl = pulses[f_idx] if f_idx < len(pulses) else (0.35 + 0.30 * abs(math.sin(t_sec * 9.0)))
+        bar_heights = [0.45, 0.85, 1.0, 0.70, 0.95, 0.55, 0.80, 0.40]
+        base_x, mid_y = 485, 138
+        for bi, mult in enumerate(bar_heights):
+            bh = max(8, int(36 * lvl * mult * (0.75 + 0.25 * math.sin(t_sec * 14.0 + bi))))
+            bx = base_x + bi * 11
+            ed.rounded_rectangle([(bx, mid_y - bh // 2), (bx + 6, mid_y + bh // 2)], radius=3, fill=(240, 246, 255, 225))
+
     def frame_gen():
         global_t = 0.0
+        frame_counter = 0
         wipe_dur = 0.26
         is_holo = style_key == "hologram"
+        first_blur = next((s["photo_blur_arr"] for s in news_slides if s["photo_blur_arr"] is not None), None)
 
         # ۱. مقدمه
         n_intro = max(1, int(intro_dur * fps))
         for i in range(n_intro):
             lt = i / fps
             global_t += 1.0 / fps
-            bg = make_dark_gradient_bg(global_t, (204, 18, 28), cyan_mode=is_holo)
+            if is_holo and first_blur is not None:
+                ah, aw = first_blur.shape[:2]
+                z = 1.0 + 0.08 * (lt / max(0.1, intro_dur))
+                cw, ch = int(aw / z), int(ah / z)
+                bg = cv2.resize(first_blur[(ah - ch) // 2:(ah + ch) // 2, (aw - cw) // 2:(aw + cw) // 2], (w, h))
+            else:
+                bg = make_dark_gradient_bg(global_t, (204, 18, 28), cyan_mode=is_holo)
             dy = int(70 * ((1.0 - min(1.0, lt / 0.50)) ** 3))
             sbox = (intro_box[0], intro_box[1] + dy, intro_box[2], intro_box[3] + dy)
             frame = apply_glass_box(bg, sbox, radius=36, alpha=0.58)
-            if is_holo:
-                draw_holo_particles(frame, global_t)
             frame.alpha_composite(intro_ov, (0, dy))
             if lt > (intro_dur - wipe_dur):
                 p = (lt - (intro_dur - wipe_dur)) / wipe_dur
-                draw_laser_wipe(frame, p) if is_holo else draw_broadcast_wipe(frame, "in", p)
+                draw_broadcast_wipe(frame, "in", p, stripe_rgb=(56, 224, 255) if is_holo else (204, 18, 28))
+            frame_counter += 1
             yield np.array(frame.convert("RGB"), dtype=np.uint8)
 
         # ۲. اسلایدهای خبرها
@@ -2115,6 +2280,7 @@ def build_daily_summary_reel_sync(items: list, style_key: str = "broadcast", nar
             dur = sl["dur"]
             n_f = max(1, int(dur * fps))
             photo_arr = sl["photo_arr"]
+            blur_arr = sl["photo_blur_arr"]
 
             for i in range(n_f):
                 lt = i / fps
@@ -2122,18 +2288,19 @@ def build_daily_summary_reel_sync(items: list, style_key: str = "broadcast", nar
                 frac = lt / max(0.1, dur)
 
                 if is_holo:
-                    bg = make_dark_gradient_bg(global_t, sl["accent"], cyan_mode=True)
+                    if blur_arr is not None:
+                        ah, aw = blur_arr.shape[:2]
+                        z = 1.02 + 0.10 * frac
+                        cw, ch = int(aw / z), int(ah / z)
+                        bg = cv2.resize(blur_arr[(ah - ch) // 2:(ah + ch) // 2, (aw - cw) // 2:(aw + cw) // 2], (w, h))
+                        bg = (bg.astype(np.float32) * 0.62).astype(np.uint8)
+                    else:
+                        bg = make_dark_gradient_bg(global_t, sl["accent"], cyan_mode=True)
                     frame = Image.fromarray(bg).convert("RGBA")
                     draw_holo_particles(frame, global_t)
-                    angle = 7.5 * math.sin(global_t * 1.15)
-                    tilted = _warp_perspective_card(sl["holo_card"], angle)
-                    float_y = int(285 + 16 * math.sin(global_t * 1.8))
-                    frame.alpha_composite(tilted, ((w - tilted.width) // 2, float_y))
-                    card_prog = min(1.0, max(0.0, (lt - 0.08) / 0.45))
-                    dy = int(90 * ((1.0 - card_prog) ** 3))
-                    cur_box = (card_box_base[0], card_box_base[1] + dy, card_box_base[2], card_box_base[3] + dy)
-                    frame = apply_glass_box(np.array(frame.convert("RGB"), dtype=np.uint8), cur_box, radius=34, tint=(10, 20, 38), alpha=0.68)
-                    frame.alpha_composite(sl["card_content"], (cur_box[0], cur_box[1]))
+                    slide_in = int(55 * ((1.0 - min(1.0, lt / 0.35)) ** 3))
+                    frame.alpha_composite(sl["holo_card"], (holo_box[0], holo_box[1] + slide_in))
+                    draw_header_equalizer(frame, frame_counter, global_t)
 
                 elif style_key == "split":
                     bg = np.full((h, w, 3), (17, 20, 28), dtype=np.uint8)
@@ -2186,7 +2353,6 @@ def build_daily_summary_reel_sync(items: list, style_key: str = "broadcast", nar
                         draw_rtl_text(fd, (w // 2, by1), kln, fnt_k, (255, 255, 255, 255), align="center", shadow=False)
 
                 else:
-                    # broadcast و live
                     if photo_arr is not None:
                         ah, aw = photo_arr.shape[:2]
                         z = 1.0 + 0.09 * frac
@@ -2208,24 +2374,25 @@ def build_daily_summary_reel_sync(items: list, style_key: str = "broadcast", nar
                 if style_key in ("live", "split"):
                     td = ImageDraw.Draw(frame)
                     td.rectangle([(0, 1745), (w, 1820)], fill=(185, 16, 26, 240))
-                    draw_rtl_text(td, (w // 2, 1762), f"آخرین خبرهای شیراز و استان فارس  •  {BRAND_HANDLE}", load_font("bold", 30), (255, 255, 255, 255), align="center", shadow=False)
+                    draw_rtl_text(td, (w // 2, 1762), f"مهم‌ترین اخبار ایران و شیراز  •  {BRAND_HANDLE}", load_font("bold", 30), (255, 255, 255, 255), align="center", shadow=False)
                 else:
                     draw_rtl_text(
-                        ImageDraw.Draw(frame), (w // 2, 1785),
-                        "بسته خبری روزانه  |  آخرین خبرهای شیراز و استان فارس",
-                        load_font("regular", 26), (200, 208, 222, 205), align="center", shadow=False,
+                        ImageDraw.Draw(frame), (w // 2, 1685 if is_holo else 1785),
+                        "گزارش صوتی و تصویری  |  مهم‌ترین اخبار ایران و شیراز",
+                        load_font("regular", 28 if is_holo else 26), (225, 232, 244, 225), align="center", shadow=True,
                     )
 
                 if lt < wipe_dur:
                     p = lt / wipe_dur
-                    draw_laser_wipe(frame, p) if is_holo else draw_broadcast_wipe(frame, "out", p)
+                    draw_broadcast_wipe(frame, "out", p, stripe_rgb=sl["accent"])
                 elif lt > (dur - wipe_dur):
                     p = (lt - (dur - wipe_dur)) / wipe_dur
-                    draw_laser_wipe(frame, p) if is_holo else draw_broadcast_wipe(frame, "in", p)
+                    draw_broadcast_wipe(frame, "in", p, stripe_rgb=sl["accent"])
 
+                frame_counter += 1
                 yield np.array(frame.convert("RGB"), dtype=np.uint8)
 
-        # ۳. پایان
+        # ۳. پایان (دکمه قرمز «فالو کنید +» که در نیمه دوم به سبز «دنبال شد» تبدیل می‌شود)
         n_out = max(1, int(outro_dur * fps))
         for i in range(n_out):
             lt = i / fps
@@ -2234,10 +2401,21 @@ def build_daily_summary_reel_sync(items: list, style_key: str = "broadcast", nar
             frame = apply_glass_box(bg, outro_box, radius=36, alpha=0.58)
             if is_holo:
                 draw_holo_particles(frame, global_t)
-            frame.alpha_composite(outro_ov)
+            frame.alpha_composite(outro_base)
+
+            od_dyn = ImageDraw.Draw(frame)
+            od_dyn.rounded_rectangle([(118, 1055), (w - 118, 1180)], radius=24, fill=(14, 18, 28, 235), outline=(255, 255, 255, 65), width=2)
+            draw_rtl_text(od_dyn, (165, 1094), BRAND_HANDLE, load_font("bold", 40), (255, 255, 255, 255), align="left", shadow=False, is_rtl=False)
+
+            followed = lt >= (outro_dur * 0.52)
+            btn_fill = (22, 163, 74, 255) if followed else (214, 24, 34, 255)
+            btn_lbl = "دنبال شد" if followed else "فالو کنید +"
+            od_dyn.rounded_rectangle([(w - 430, 1072), (w - 142, 1164)], radius=18, fill=btn_fill)
+            draw_rtl_text(od_dyn, (w - 286, 1094), btn_lbl, load_font("bold", 36), (255, 255, 255, 255), align="center", shadow=False)
+
             if lt < wipe_dur:
-                p = lt / wipe_dur
-                draw_laser_wipe(frame, p) if is_holo else draw_broadcast_wipe(frame, "out", p)
+                draw_broadcast_wipe(frame, "out", lt / wipe_dur, stripe_rgb=(56, 224, 255) if is_holo else (204, 18, 28))
+            frame_counter += 1
             yield np.array(frame.convert("RGB"), dtype=np.uint8)
 
     pipe_frames_to_mp4(frame_gen(), out_mp4, audio_path, fps=fps, loop_audio=loop_audio)
